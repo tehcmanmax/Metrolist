@@ -26,6 +26,12 @@ data class TimedLyricLine(
 class YouTubeLyricsProvider(
     private val youtubeLyricsApi: YouTubeLyricsApi,
 ) {
+    internal suspend fun hasCyrillicLyrics(videoId: String): Boolean? {
+        val endpoint = extractLyricsEndpointId(youtubeLyricsApi.watchNext(videoId)) ?: return null
+        val lyrics = extractLyricsText(youtubeLyricsApi.browse(endpoint)) ?: return null
+        return lyrics.any { it in '\u0400'..'\u04FF' }
+    }
+
     suspend fun getLyrics(videoId: String): String? {
         return try {
             val nextResponse = youtubeLyricsApi.watchNext(videoId)

@@ -35,6 +35,7 @@ import com.metrolist.shared.api.YouTubeResponseParser.secondarySectionList
 import com.metrolist.shared.api.YouTubeResponseParser.sectionListRenderer
 import com.metrolist.shared.api.YouTubeResponseParser.textContent
 import com.metrolist.shared.api.YouTubeResponseParser.uploadShelfObjects
+import com.metrolist.shared.api.lyrics.YouTubeLyricsProvider
 import com.metrolist.shared.api.musicvideo.MusicVideoCounterpart
 import com.metrolist.shared.api.musicvideo.parseAllMusicVideoCounterparts
 import com.metrolist.shared.api.musicvideo.parseMusicVideoCounterpart
@@ -101,6 +102,7 @@ import com.metrolist.shared.state.youTubeLanguage
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.viewmodels.LIBRARY_REFRESH_TTL_MILLIS
 import com.metrolist.shared.youtube.logging.YtLogger
+import com.metrolist.shared.youtube.lyrics.InnerTubeLyricsApi
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
@@ -2854,6 +2856,9 @@ class YouTubeRepository(
         val page = parseRadioQueueResponse(nextResponse(continuation = continuation))
         return page.copy(songs = BlockedContent.filterSongs(page.songs))
     }
+
+    internal suspend fun hasCyrillicLyrics(videoId: String): Boolean? =
+        YouTubeLyricsProvider(InnerTubeLyricsApi(innerTube)).hasCyrillicLyrics(videoId)
 
     suspend fun getMusicVideoCounterpart(
         videoId: String,
