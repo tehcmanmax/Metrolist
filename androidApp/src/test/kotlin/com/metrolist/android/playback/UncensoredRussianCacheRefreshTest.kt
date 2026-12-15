@@ -14,6 +14,7 @@ import com.metrolist.shared.model.AlbumItem
 import com.metrolist.shared.model.AlbumPage
 import com.metrolist.shared.model.AlbumTiny
 import com.metrolist.shared.model.ArtistTiny
+import com.metrolist.shared.model.SearchResultPage
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.settings.Settings
@@ -402,6 +403,7 @@ class UncensoredRussianCacheRefreshTest {
 
             fun resolver(videoDuration: Long) =
                 MusicVideoResolver(
+                    search = { _, _ -> SearchResultPage(emptyList()) },
                     counterpartLookup = { null },
                     albumLookup = {
                         AlbumPage(AlbumItem("album_2004", "2004", null, artists), listOf(track, listedVideo))

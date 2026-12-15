@@ -141,49 +141,96 @@ class MusicVideoResolver(
         loadCacheFromDisk()
     }
 
-    /**
-     * Returns the official music video of a Russian-language [song] when it is the same recording, or null.
-     * Labels mute words in the streaming releases of Russian songs to comply with Russian law, while the
-     * music video usually keeps the original audio.
-     */
-    suspend fun findUncensoredVersion(song: SongItem): SongItem? {
-        if (!song.canSwitchToMusicVideo) return null
-        // Skip the extra request for unmarked songs that are not visibly Russian.
-        if (!song.isMarkedExplicit() && !song.hasCyrillicMetadata()) return null
-        // Songs from the library, playlists and downloads can lose the explicit badge, so ask YouTube Music.
-        val metadata = if (song.isMarkedExplicit() && song.duration != null) null else trackMetadata(song.id)
-        if (!song.isMarkedExplicit() && metadata?.isMarkedExplicit() != true) {
-            return uncensoredDecision(song, null, "kept album track: not marked explicit")
-        }
-        // YouTube Music can transliterate both the title and the artist in the user's language.
-        val localized =
-            if (song.hasCyrillicMetadata()) {
+    private val cyrillicLyrics = linkedMapOf<String, Boolean>()
+
+    private suspend fun hasCyrillicText(song: SongItem): Boolean {
+        if (song.hasCyrillicMetadata() || russianMetadata(song.id)?.hasCyrillicMetadata() == true) return true
+        // Russian recordings can have only Latin letters in their title and credits.
+        val generation = cacheMutex.withLock { cyrillicLyrics[song.id]?.let { return it } ?: cacheGeneration }
+        val result =
+            try {
+                withTimeoutOrNull(LOCALIZED_METADATA_TIMEOUT_MS) { GlobalYouTubeRepository.instance.hasCyrillicLyrics(song.id) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 null
-            } else {
-                russianMetadata(song.id)?.takeIf { it.hasCyrillicMetadata() }
-                    ?: return uncensoredDecision(song, null, "kept album track: not a Russian song")
+            } ?: return false
+        cacheMutex.withLock {
+            if (generation == cacheGeneration) {
+                cyrillicLyrics[song.id] = result
+                if (cyrillicLyrics.size > CACHE_MAX_ENTRIES) cyrillicLyrics.remove(cyrillicLyrics.keys.first())
             }
-        // Songs opened from search results carry no duration.
-        val trackDuration =
-            (song.duration ?: metadata?.duration ?: localized?.duration ?: trackMetadata(song.id)?.duration)
-                ?.takeIf { it > 0L } ?: return uncensoredDecision(song, null, "kept album track: unknown track length")
-        val found =
-            resolveMusicVideo(song) as? MusicVideoResult.Found
-                ?: return uncensoredDecision(song, null, "kept album track: no music video found")
-        // Album video pages list each video with the album track's duration, so read the video's own length.
-        val video = songLookup(found.videoId)
-        val videoDuration =
-            video?.duration?.takeIf { it > 0L }
-                ?: return uncensoredDecision(song, null, "kept album track: unknown video length")
-        val lengths = "track ${trackDuration}s, video ${videoDuration}s"
-        val videoType = video.musicVideoType ?: found.targetSong?.musicVideoType
-        if (!isOfficialVideoType(videoType)) return uncensoredDecision(song, null, "kept album track: video is not official")
-        // A video with an intro, an outro or a different edit is not the same recording.
-        if (abs(videoDuration - trackDuration) > UNCENSORED_VERSION_MAX_DURATION_DIFF_SECONDS) {
-            return uncensoredDecision(song, null, "kept album track: lengths differ by more than 3 s ($lengths)")
         }
-        return uncensoredDecision(song, video, "playing uncensored music video ${video.id} ($lengths)")
+        return result
     }
+
+    suspend fun findUncensoredVersion(song: SongItem): SongItem? {
+        if (!isRussianExplicitSong(song)) return uncensoredDecision(song, null, "kept album track: no explicit or Cyrillic match")
+        val duration =
+            song.duration?.takeIf { it > 0L } ?: trackMetadata(song.id)?.duration?.takeIf { it > 0L }
+                ?: return uncensoredDecision(song, null, "kept album track: unknown track length")
+        val track = song.copy(duration = duration)
+        val video = matchingOfficialAudio(track, duration)
+        val message =
+            if (video == null) {
+                "kept album track: no matching official video within 3 s of ${duration}s"
+            } else {
+                "playing uncensored music video ${video.id} (track ${duration}s, video ${video.duration}s)"
+            }
+        return uncensoredDecision(song, video, message)
+    }
+
+    private suspend fun matchingOfficialAudio(
+        track: SongItem,
+        duration: Long,
+    ): SongItem? {
+        suspend fun officialAudio(found: MusicVideoResult.Found): SongItem? {
+            // Album video pages sometimes report the track length instead of the video's own length.
+            val video = songLookup(found.videoId) ?: return null
+            val type = video.musicVideoType ?: found.targetSong?.musicVideoType
+            return video.takeIf {
+                it.id != track.id && isOfficialVideoType(type) &&
+                    it.durationMatches(duration) && MusicVideoMatcher.hasSameAudioVariant(it, track)
+            }
+        }
+
+        val direct = resolveMusicVideo(track) as? MusicVideoResult.Found
+        if (direct != null) {
+            officialAudio(direct)?.let { return it }
+            // The video toggle can select a live performance or a longer edit.
+            val videos = search(buildVideoSearchQuery(track, includeOfficial = false), SearchFilter.VIDEO)
+            val eligible =
+                videos.items.filterIsInstance<SongItem>().filter {
+                    it.id != direct.videoId && isOfficialVideoType(it.musicVideoType) &&
+                        it.durationMatches(duration) && MusicVideoMatcher.hasSameAudioVariant(it, track)
+                }
+            MusicVideoMatcher.findBestMatch(track, eligible)?.let { match ->
+                officialAudio(MusicVideoResult.Found(match.id, targetSong = match))?.let { return it }
+            }
+        }
+
+        // A reissue can lack the original release's video link. Keep the queue item unchanged.
+        val songs = search(buildVideoSearchQuery(track, includeOfficial = false), SearchFilter.SONG)
+        val title = MusicVideoMatcher.normalizeTitle(track.title)
+        val duplicates =
+            songs.items
+                .filterIsInstance<SongItem>()
+                .filter { it.canSwitchToMusicVideo && MusicVideoMatcher.normalizeTitle(it.title) == title }
+                .distinctBy { it.id }
+                .toMutableList()
+        repeat(MAX_DUPLICATE_LOOKUPS) {
+            val duplicate = MusicVideoMatcher.findBestTrackMatch(track, duplicates) ?: return null
+            duplicates.remove(duplicate)
+            val sibling = duplicate.takeIf { (it.duration ?: 0L) > 0L } ?: songLookup(duplicate.id) ?: return@repeat
+            if (!sibling.durationMatches(duration)) return@repeat
+            val linked = resolveMusicVideo(sibling) as? MusicVideoResult.Found ?: return@repeat
+            officialAudio(linked)?.let { return it }
+        }
+        return null
+    }
+
+    private fun SongItem.durationMatches(seconds: Long): Boolean =
+        duration?.let { it > 0L && abs(it - seconds) <= UNCENSORED_VERSION_MAX_DURATION_DIFF_SECONDS } == true
 
     private fun uncensoredDecision(
         song: SongItem,
@@ -198,8 +245,7 @@ class MusicVideoResolver(
         if (!song.canSwitchToMusicVideo) return false
         if (!song.isMarkedExplicit() && !song.hasCyrillicMetadata()) return false
         if (!song.isMarkedExplicit() && trackMetadata(song.id)?.isMarkedExplicit() != true) return false
-        if (song.hasCyrillicMetadata()) return true
-        return russianMetadata(song.id)?.hasCyrillicMetadata() == true
+        return hasCyrillicText(song)
     }
 
     private fun SongItem.isMarkedExplicit(): Boolean = isExplicit || explicitness == true
@@ -530,6 +576,7 @@ class MusicVideoResolver(
         cacheMutex.withLock {
             cacheGeneration++
             cache.entries.removeAll { it.key == buildCacheKey(song) || it.value.videoId == song.id }
+            cyrillicLyrics.remove(song.id)
             authoritativeCache.remove(song.id)
             localizedSongs.keys.removeAll { it.second == song.id }
             resolvedSongs.remove(song.id)
@@ -560,6 +607,7 @@ class MusicVideoResolver(
             localizedSongs.clear()
             resolvedSongs.clear()
             trackMetadata.clear()
+            cyrillicLyrics.clear()
             trackCache.clear()
             trackInFlight.values.forEach { it.complete(MusicTrackResult.Error) }
             trackInFlight.clear()
@@ -805,6 +853,7 @@ class MusicVideoResolver(
         private const val CACHE_NEGATIVE_TTL_MS = 7L * 24 * 60 * 60 * 1000
         private const val CACHE_MAX_ENTRIES = 200
         private const val LOCALIZED_METADATA_TIMEOUT_MS = 2_000L
+        private const val MAX_DUPLICATE_LOOKUPS = 3
         private const val UNCENSORED_VERSION_MAX_DURATION_DIFF_SECONDS = 3L
         private const val TRACK_CACHE_TTL_MS = 5L * 60 * 1000
         private const val TRACK_NOT_FOUND_TTL_MS = 7L * 24 * 60 * 60 * 1000
